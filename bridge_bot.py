@@ -228,6 +228,14 @@ def bot2_loop(stop_event, timeout):
                     append_file(NOTE2, section)
                     print(f"[bot2] result for '{name}' written to note2")
 
+                    # trim notes2.txt
+                    try:
+                        full2 = read_file(NOTE2)
+                        if len(full2) > 10000:
+                            write_file(NOTE2, full2[-10000:])
+                    except Exception:
+                        pass
+
                 # trim notes1.txt to avoid unbounded growth
                 try:
                     full = read_file(NOTE1)
@@ -243,23 +251,28 @@ def bot2_loop(stop_event, timeout):
 # ---------------- Bot 3: note2 -> clipboard (if different from last) ----------------
 def bot3_loop(stop_event):
     print("[bot3] watching note2 and mirroring to clipboard…")
-    last_out = read_small(LAST_CLIP_OUT)
+    last_hash = ""
+    try:
+        last_hash = open(LAST_CLIP_OUT).read().strip()
+    except Exception:
+        pass
     while not stop_event.is_set():
         try:
             text = read_file(NOTE2).strip()
-            if text and text != last_out:
-                # extract only the last RESULT block to avoid dumping entire history
+            if text:
                 parts = re.split(r"(?=^=== NOTE2 RESULT)", text, flags=re.M)
                 last_block = parts[-1].strip() if parts else text
-                if last_block != last_out:
-                    last_out = last_block
-                    write_small(LAST_CLIP_OUT, last_block)
+                h = hashlib.sha256(last_block.encode()).hexdigest()
+                if last_block and h != last_hash:
+                    last_hash = h
+                    write_small(LAST_CLIP_OUT, h)
                     set_clipboard(last_block)
-                    print(f"[bot3] clipboard updated with last result ({len(last_block)} chars)")
+                    print(f"[bot3] clipboard updated ({len(last_block)} chars)")
             time.sleep(POLL)
         except Exception as e:
             log_error(f"bot3 error: {e}")
             time.sleep(1)
+
 
 # ---------------- main ----------------
 def main():
