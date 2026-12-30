@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Chat Bridge Bot — Phase 9.1: Clipboard Logger + Note Runner + Note Rotation (keep last 2)."""
-import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json
+"""Chat Bridge Bot — Phase 10: 3-bot architecture (clip->note1, note1->exec->note2, note2->clipboard)."""
+import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json, threading
 
-SKIP_MARKER = "⛔"
+SKIP_MARKER = "⛔"            # marker for messages allowed into note1
 BLOCK_RE = re.compile(r"<<<RUN(?::(?P<name>[\w\-]+))?>>>\s*(?P<code>.*?)\s*<<<END>>>", re.S)
-NOTES_FILE = os.path.expanduser("~/bridge_bot/notes.txt")
-SDCARD_NOTES = "/sdcard/notes.txt"
+
+NOTE1 = os.path.expanduser("~/bridge_bot/notes1.txt")
+NOTE2 = os.path.expanduser("~/bridge_bot/notes2.txt")
 ERROR_LOG = os.path.expanduser("~/.bridge_bot_error.log")
 MEMORY_FILE = os.path.expanduser("~/.bridge_bot_memory.json")
-LAST_CLIP_FILE = os.path.expanduser("~/.bridge_bot_last_clip.txt")
+LAST_CLIP_IN = os.path.expanduser("~/.bridge_bot_last_clip_in.txt")
+LAST_CLIP_OUT = os.path.expanduser("~/.bridge_bot_last_clip_out.txt")
 MAX_OUTPUT = 4000
 MAX_HISTORY = 3
-KEEP_SECTIONS = 2       # how many recent sections to keep
-ROTATE_EVERY = 10       # every N messages, rotate
+POLL = 0.3
 
 FORBIDDEN_PATTERNS = [
     r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",
@@ -46,7 +47,6 @@ CLIP_ENV, CLIP_GET, CLIP_SET = detect_clipboard()
 def acquire_wakelock():
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print("[bot] wake-lock acquired")
 
 def release_wakelock():
     if shutil.which("termux-wake-unlock"):
@@ -79,53 +79,63 @@ def set_clipboard(text):
     except Exception as e:
         log_error(f"clipboard write failed: {e}")
 
-def read_note():
+def read_file(path):
     try:
-        with open(NOTES_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return f.read()
     except Exception:
         return ""
 
-def write_note(text):
+def write_file(path, text):
     try:
-        with open(NOTES_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        try:
-            with open(SDCARD_NOTES, "w", encoding="utf-8") as f:
-                f.write(text)
-        except Exception:
-            pass
     except Exception as e:
-        log_error(f"write_note failed: {e}")
+        log_error(f"write_file {path} failed: {e}")
 
-def append_note(section):
-    write_note(read_note() + section)
-
-def split_sections(text):
-    # split on section headers (CLIP or RESULT)
-    parts = re.split(r"(?=^={5,} CLIP|^={3,} RESULT)", text, flags=re.M)
-    return [p for p in parts if p.strip()]
-
-def rotate_note(keep=KEEP_SECTIONS):
-    secs = split_sections(read_note())
-    if len(secs) > keep:
-        write_note("".join(secs[-keep:]))
-        print(f"[bot] note rotated: kept {keep} of {len(secs)} sections")
-
-def load_last_clip():
+def append_file(path, text):
     try:
-        with open(LAST_CLIP_FILE, "r", encoding="utf-8") as f:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+    except Exception as e:
+        log_error(f"append_file {path} failed: {e}")
+
+def read_small(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
             return f.read()
     except Exception:
         return ""
 
-def save_last_clip(text):
+def write_small(path, text):
     try:
-        with open(LAST_CLIP_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(text)
     except Exception:
         pass
 
+# ---------------- Bot 1: clipboard -> note1 (only with marker) ----------------
+def bot1_loop(stop_event):
+    print("[bot1] watching clipboard for marked messages…")
+    last_clip = read_small(LAST_CLIP_IN)
+    while not stop_event.is_set():
+        try:
+            clip = get_clipboard()
+            if clip and clip != last_clip:
+                last_clip = clip
+                write_small(LAST_CLIP_IN, clip)
+                if clip.lstrip().startswith(SKIP_MARKER):
+                    section = f"\n\n===== NOTE1 @ {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{clip}\n"
+                    append_file(NOTE1, section)
+                    print(f"[bot1] saved marked clipboard to note1 ({len(clip)} chars)")
+                else:
+                    print("[bot1] clipboard has no marker -> ignored")
+            time.sleep(POLL)
+        except Exception as e:
+            log_error(f"bot1 error: {e}")
+            time.sleep(1)
+
+# ---------------- helper: blacklist / memory / exec ----------------
 def load_memory():
     try:
         with open(MEMORY_FILE) as f:
@@ -180,77 +190,88 @@ def format_output(rc, out, err, timed_out=False, timeout_secs=None):
         body = "…[truncated]…\n" + body[-MAX_OUTPUT:]
     return f"{header}\n{body}"
 
-def process_clipboard_and_notes(force, timeout, msg_count):
-    clip = get_clipboard()
-    if clip:
-        last = load_last_clip()
-        if clip != last:
-            save_last_clip(clip)
-            if not clip.lstrip().startswith(SKIP_MARKER):
-                append_note(f"\n\n===== CLIP @ {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{clip}\n")
-                msg_count += 1
-                print(f"[bot] clipboard saved to note ({len(clip)} chars), msg #{msg_count}")
-            else:
-                print("[bot] clipboard started with skip marker, not saved")
+# ---------------- Bot 2: note1 -> exec -> note2 ----------------
+def bot2_loop(stop_event, timeout):
+    print("[bot2] watching note1 for RUN blocks…")
+    while not stop_event.is_set():
+        try:
+            text = read_file(NOTE1)
+            matches = list(BLOCK_RE.finditer(text))
+            if matches:
+                mem = load_memory()
+                for m in matches:
+                    code = m.group("code")
+                    name = m.group("name") or "anon"
+                    h = hashlib.sha256(code.encode()).hexdigest()
+                    if h in mem:
+                        continue
+                    forb = is_forbidden(code)
+                    if forb:
+                        res = f"=== RESULT ({name}) ===\nEXIT: 403\n[BLOCKED] {forb}\n"
+                    else:
+                        print(f"[bot2] executing '{name}'…")
+                        rc, out, err, to = run_block({"name": name, "code": code}, timeout)
+                        res = format_output(rc, out, err, to, timeout)
+                        if rc == 0:
+                            notify("اجرا موفق ✅", f"'{name}' اجرا شد")
+                        else:
+                            notify("اجرا خطا ❌", f"'{name}' EXIT={rc}")
+                    save_memory(mem + [h])
+                    mem = load_memory()
+                    section = f"\n=== NOTE2 RESULT ({name}) @ {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{res}\n"
+                    append_file(NOTE2, section)
+                    print(f"[bot2] result for '{name}' written to note2")
+            time.sleep(POLL)
+        except Exception as e:
+            log_error(f"bot2 error: {e}")
+            time.sleep(1)
 
-    note_text = read_note()
-    matches = list(BLOCK_RE.finditer(note_text))
-    mem = load_memory()
-    for m in matches:
-        code = m.group("code")
-        name = m.group("name") or "anon"
-        h = hashlib.sha256(code.encode()).hexdigest()
-        if not force and h in mem:
-            continue
-        forbidden = is_forbidden(code)
-        if forbidden:
-            res = f"=== RESULT ({name}) ===\nEXIT: 403\n[BLOCKED] {forbidden}\n"
-            append_note("\n" + res)
-            set_clipboard(res)
-            notify("کد بلاک شد 🚫", f"الگوی غیرمجاز: {forbidden}")
-            save_memory(mem + [h])
-            continue
-        print(f"[bot] executing '{name}' from notes…")
-        rc, out, err, timed_out = run_block({"name": name, "code": code}, timeout)
-        save_memory(mem + [h])
-        res = format_output(rc, out, err, timed_out, timeout)
-        marker = f"=== RESULT ({name}) @ {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{res}\n"
-        append_note("\n" + marker)
-        set_clipboard(res)
-        print(f"[bot] done '{name}' EXIT={rc}")
+# ---------------- Bot 3: note2 -> clipboard (if different from last) ----------------
+def bot3_loop(stop_event):
+    print("[bot3] watching note2 and mirroring to clipboard…")
+    last_out = read_small(LAST_CLIP_OUT)
+    while not stop_event.is_set():
+        try:
+            text = read_file(NOTE2).strip()
+            if text and text != last_out:
+                # extract only the last RESULT block to avoid dumping entire history
+                parts = re.split(r"(?=^=== NOTE2 RESULT)", text, flags=re.M)
+                last_block = parts[-1].strip() if parts else text
+                if last_block != last_out:
+                    last_out = last_block
+                    write_small(LAST_CLIP_OUT, last_block)
+                    set_clipboard(last_block)
+                    print(f"[bot3] clipboard updated with last result ({len(last_block)} chars)")
+            time.sleep(POLL)
+        except Exception as e:
+            log_error(f"bot3 error: {e}")
+            time.sleep(1)
 
-    if msg_count >= ROTATE_EVERY:
-        rotate_note(KEEP_SECTIONS)
-        msg_count = 0
-    return msg_count
-
-def watch(interval, force, timeout):
-    acquire_wakelock()
-    print(f"[bot] watching clipboard + notes every {interval}s… Ctrl+C to stop")
-    msg_count = 0
-    try:
-        while True:
-            try:
-                msg_count = process_clipboard_and_notes(force, timeout, msg_count)
-            except Exception as e:
-                log_error(f"loop error: {e}")
-            time.sleep(interval)
-    except KeyboardInterrupt:
-        print("\n[bot] stopped.")
-    finally:
-        release_wakelock()
-
+# ---------------- main ----------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--watch", action="store_true")
-    ap.add_argument("--interval", type=float, default=0.3)
+    ap.add_argument("--interval", type=float, default=POLL)
     ap.add_argument("--timeout", type=int, default=60)
-    ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
-    if args.watch:
-        watch(args.interval, args.force, args.timeout)
-    else:
-        process_clipboard_and_notes(args.force, args.timeout, 0)
+
+    acquire_wakelock()
+    stop_event = threading.Event()
+
+    t1 = threading.Thread(target=bot1_loop, args=(stop_event,), daemon=True)
+    t2 = threading.Thread(target=bot2_loop, args=(stop_event, args.timeout), daemon=True)
+    t3 = threading.Thread(target=bot3_loop, args=(stop_event,), daemon=True)
+    t1.start(); t2.start(); t3.start()
+    print("[bot] all three bots running (clip->note1, note1->exec->note2, note2->clipboard)")
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n[bot] stopping…")
+        stop_event.set()
+    finally:
+        release_wakelock()
 
 if __name__ == "__main__":
     main()
