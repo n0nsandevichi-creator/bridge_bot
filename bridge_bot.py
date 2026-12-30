@@ -1,11 +1,39 @@
 #!/usr/bin/env python3
-"""Chat Bridge Bot — Phase 6: notifications."""
-import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time
+"""Chat Bridge Bot — Phase 7: lightweight blacklist + skip marker + 3-hash memory + auto-run."""
+import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json
+
+# ---- Special skip marker (if text starts with this, do NOT run) ----
+SKIP_MARKER = "⛔"
 
 BLOCK_RE = re.compile(r"<<<RUN(?::(?P<name>[\w\-]+))?>>>\s*(?P<code>.*?)\s*<<<END>>>", re.S)
 STATE_FILE = os.path.expanduser("~/.bridge_bot_state")
 ERROR_LOG = os.path.expanduser("~/.bridge_bot_error.log")
+MEMORY_FILE = os.path.expanduser("~/.bridge_bot_memory.json")
 MAX_OUTPUT = 4000
+MAX_HISTORY = 3
+
+# ---- Lightweight blacklist: only truly dangerous / irreversible stuff ----
+FORBIDDEN_PATTERNS = [
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",   # rm -rf / (root)
+    r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*\s+/\s*$",   # rm -f /
+    r"\bmkfs\b",
+    r"\bdd\s+.*of=/dev/",
+    r"\bshred\b",
+    r">\s*/dev/sd[a-z]",
+    r"\bwipefs\b",
+    r":\(\)\s*\{\s*:\|:&\s*\};:",             # fork bomb
+    r"\bkill\s+-9\s+-1\b",                    # kill all
+    r"\bshutdown\b",
+    r"\breboot\b",
+    r"\bpoweroff\b",
+    r"\bhalt\b",
+    r"/etc/shadow",
+    r"/etc/sudoers",
+    r"\bcurl\b.*\|\s*bash",                   # curl | bash
+    r"\bwget\b.*\|\s*bash",                   # wget | bash
+    r"\bnc\b.*-e\b",                          # reverse shell
+    r"\bbash\s+-i\s+>&\s*/dev/tcp",           # reverse shell
+]
 
 def detect_clipboard():
     if shutil.which("termux-clipboard-get"):
@@ -24,10 +52,8 @@ CLIP_ENV, CLIP_GET, CLIP_SET = detect_clipboard()
 def notify(title, content):
     if shutil.which("termux-notification"):
         try:
-            subprocess.run(
-                ["termux-notification", "--title", title, "--content", content],
-                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
+            subprocess.run(["termux-notification", "--title", title, "--content", content],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
         except Exception:
             pass
@@ -69,14 +95,27 @@ def extract_last_block(text):
 def block_hash(block):
     return hashlib.sha256(block["code"].encode()).hexdigest()
 
-def load_state():
+# ---- memory: last 3 hashes ----
+def load_memory():
     try:
-        with open(STATE_FILE) as f: return f.read().strip()
-    except FileNotFoundError:
-        return ""
+        with open(MEMORY_FILE) as f:
+            data = json.load(f)
+            return data.get("hashes", [])
+    except Exception:
+        return []
 
-def save_state(h):
-    with open(STATE_FILE, "w") as f: f.write(h)
+def save_memory(hashes):
+    try:
+        with open(MEMORY_FILE, "w") as f:
+            json.dump({"hashes": hashes[-MAX_HISTORY:]}, f)
+    except Exception:
+        pass
+
+def is_forbidden(code):
+    for pattern in FORBIDDEN_PATTERNS:
+        if re.search(pattern, code, re.IGNORECASE):
+            return pattern
+    return None
 
 def run_block(block, timeout):
     with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
@@ -108,10 +147,7 @@ def format_output(rc, out, err, timed_out=False, timeout_secs=None):
     else:
         header = f"EXIT: {rc}"
     if not out and not err:
-        if rc != 0 and not timed_out:
-            body = f"(no output, exit {rc})"
-        else:
-            body = "(no output)"
+        body = "(no output)" if rc == 0 or timed_out else f"(no output, exit {rc})"
     else:
         parts = []
         if out: parts.append(f"--- STDOUT ---\n{out.rstrip()}")
@@ -123,39 +159,68 @@ def format_output(rc, out, err, timed_out=False, timeout_secs=None):
 
 def process_once(force, timeout):
     text = get_clipboard()
+    if not text:
+        print("[bot] clipboard empty"); return False
+
+    # ---- skip marker check ----
+    if text.lstrip().startswith(SKIP_MARKER):
+        print(f"[bot] SKIP: text starts with skip marker ({SKIP_MARKER})")
+        return False
+
     block = extract_last_block(text)
     if not block:
         print("[bot] no block in clipboard"); return False
+
+    # ---- blacklist check ----
+    forbidden = is_forbidden(block["code"])
+    if forbidden:
+        msg = f"[bot] BLOCKED by blacklist: {forbidden}"
+        print(msg)
+        log_error(f"block '{block['name']}' BLOCKED: {forbidden}")
+        set_clipboard(f"EXIT: 403\n[BLOCKED] دستور غیرمجاز: {forbidden}")
+        notify("کد بلاک شد 🚫", f"الگوی غیرمجاز: {forbidden}")
+        return False
+
     h = block_hash(block)
-    if not force and h == load_state():
-        print(f"[bot] block '{block['name']}' already executed (use --force)"); return False
+    mem = load_memory()
+    if not force and h in mem:
+        print(f"[bot] block '{block['name']}' already in last {MAX_HISTORY} memory; skipping")
+        notify("کد تکراری ⏭", f"این کد در ۳ کد آخر اجرا شده")
+        return False
+
     print(f"[bot] executing '{block['name']}'…")
     rc, out, err, timed_out = run_block(block, timeout)
-    save_state(h)
+    save_memory(mem + [h])
     result = format_output(rc, out, err, timed_out, timeout)
     set_clipboard(result)
     print(f"[bot] done. EXIT={rc}. Output in clipboard ({len(result)} chars)")
-    # Notification
     if rc == 0:
-        notify("کد اجرا شد ✅", f"EXIT: 0 — خروجی در کلیپ‌بورد است")
+        notify("کد اجرا شد ✅", "EXIT: 0 — خروجی در کلیپ‌بورد است")
     elif rc == 124:
         notify("کد timeout خورد ⏱", f"EXIT: 124 — بعد از {timeout}s")
     else:
-        notify(f"کد خطا داد ❌", f"EXIT: {rc} — خروجی در کلیپ‌بورد است")
+        notify("کد خطا داد ❌", f"EXIT: {rc} — خروجی در کلیپ‌بورد است")
     return True
 
 def watch(interval, force, timeout):
     print(f"[bot] watching ({CLIP_ENV or 'no clipboard'}) every {interval}s… Ctrl+C to stop")
     last_text = ""
-    try:
-        while True:
+    msg_count = 0
+    while True:
+        try:
             text = get_clipboard()
             if text and text != last_text:
                 last_text = text
+                msg_count += 1
+                # every 10 clipboard changes, drop a reminder into clipboard
+                if msg_count % 10 == 0:
+                    set_clipboard(f"{SKIP_MARKER} یادآوری: لطفاً کد را یک‌یکی بده و با دکمه کپی تست کن.")
+                    notify("یادآوری 📌", "هر ۱۰ پیام یکبار")
                 process_once(force, timeout)
             time.sleep(interval)
-    except KeyboardInterrupt:
-        print("\n[bot] stopped.")
+        except KeyboardInterrupt:
+            print("\n[bot] stopped.")
+            break
 
 def main():
     ap = argparse.ArgumentParser()
