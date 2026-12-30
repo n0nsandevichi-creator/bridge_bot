@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Chat Bridge Bot — Phase 7: lightweight blacklist + skip marker + 3-hash memory + auto-run."""
+"""Chat Bridge Bot — Phase 8: fully automatic (wake-lock + blacklist + skip + memory + notify)."""
 import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json
 
-# ---- Special skip marker (if text starts with this, do NOT run) ----
 SKIP_MARKER = "⛔"
-
 BLOCK_RE = re.compile(r"<<<RUN(?::(?P<name>[\w\-]+))?>>>\s*(?P<code>.*?)\s*<<<END>>>", re.S)
 STATE_FILE = os.path.expanduser("~/.bridge_bot_state")
 ERROR_LOG = os.path.expanduser("~/.bridge_bot_error.log")
@@ -12,27 +10,26 @@ MEMORY_FILE = os.path.expanduser("~/.bridge_bot_memory.json")
 MAX_OUTPUT = 4000
 MAX_HISTORY = 3
 
-# ---- Lightweight blacklist: only truly dangerous / irreversible stuff ----
 FORBIDDEN_PATTERNS = [
-    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",   # rm -rf / (root)
-    r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*\s+/\s*$",   # rm -f /
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",
+    r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*\s+/\s*$",
     r"\bmkfs\b",
     r"\bdd\s+.*of=/dev/",
     r"\bshred\b",
     r">\s*/dev/sd[a-z]",
     r"\bwipefs\b",
-    r":\(\)\s*\{\s*:\|:&\s*\};:",             # fork bomb
-    r"\bkill\s+-9\s+-1\b",                    # kill all
+    r":\(\)\s*\{\s*:\|:&\s*\};:",
+    r"\bkill\s+-9\s+-1\b",
     r"\bshutdown\b",
     r"\breboot\b",
     r"\bpoweroff\b",
     r"\bhalt\b",
     r"/etc/shadow",
     r"/etc/sudoers",
-    r"\bcurl\b.*\|\s*bash",                   # curl | bash
-    r"\bwget\b.*\|\s*bash",                   # wget | bash
-    r"\bnc\b.*-e\b",                          # reverse shell
-    r"\bbash\s+-i\s+>&\s*/dev/tcp",           # reverse shell
+    r"\bcurl\b.*\|\s*bash",
+    r"\bwget\b.*\|\s*bash",
+    r"\bnc\b.*-e\b",
+    r"\bbash\s+-i\s+>&\s*/dev/tcp",
 ]
 
 def detect_clipboard():
@@ -48,6 +45,26 @@ def detect_clipboard():
     return (None, None, None)
 
 CLIP_ENV, CLIP_GET, CLIP_SET = detect_clipboard()
+
+def acquire_wakelock():
+    if shutil.which("termux-wake-lock"):
+        try:
+            subprocess.run(["termux-wake-lock"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print("[bot] wake-lock acquired")
+            return True
+        except Exception as e:
+            log_error(f"wake-lock failed: {e}")
+    return False
+
+def release_wakelock():
+    if shutil.which("termux-wake-unlock"):
+        try:
+            subprocess.run(["termux-wake-unlock"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print("[bot] wake-lock released")
+        except Exception:
+            pass
 
 def notify(title, content):
     if shutil.which("termux-notification"):
@@ -95,12 +112,10 @@ def extract_last_block(text):
 def block_hash(block):
     return hashlib.sha256(block["code"].encode()).hexdigest()
 
-# ---- memory: last 3 hashes ----
 def load_memory():
     try:
         with open(MEMORY_FILE) as f:
-            data = json.load(f)
-            return data.get("hashes", [])
+            return json.load(f).get("hashes", [])
     except Exception:
         return []
 
@@ -162,7 +177,6 @@ def process_once(force, timeout):
     if not text:
         print("[bot] clipboard empty"); return False
 
-    # ---- skip marker check ----
     if text.lstrip().startswith(SKIP_MARKER):
         print(f"[bot] SKIP: text starts with skip marker ({SKIP_MARKER})")
         return False
@@ -171,11 +185,9 @@ def process_once(force, timeout):
     if not block:
         print("[bot] no block in clipboard"); return False
 
-    # ---- blacklist check ----
     forbidden = is_forbidden(block["code"])
     if forbidden:
-        msg = f"[bot] BLOCKED by blacklist: {forbidden}"
-        print(msg)
+        print(f"[bot] BLOCKED by blacklist: {forbidden}")
         log_error(f"block '{block['name']}' BLOCKED: {forbidden}")
         set_clipboard(f"EXIT: 403\n[BLOCKED] دستور غیرمجاز: {forbidden}")
         notify("کد بلاک شد 🚫", f"الگوی غیرمجاز: {forbidden}")
@@ -185,7 +197,7 @@ def process_once(force, timeout):
     mem = load_memory()
     if not force and h in mem:
         print(f"[bot] block '{block['name']}' already in last {MAX_HISTORY} memory; skipping")
-        notify("کد تکراری ⏭", f"این کد در ۳ کد آخر اجرا شده")
+        notify("کد تکراری ⏭", "این کد در ۳ کد آخر اجرا شده")
         return False
 
     print(f"[bot] executing '{block['name']}'…")
@@ -203,24 +215,25 @@ def process_once(force, timeout):
     return True
 
 def watch(interval, force, timeout):
+    acquire_wakelock()
     print(f"[bot] watching ({CLIP_ENV or 'no clipboard'}) every {interval}s… Ctrl+C to stop")
     last_text = ""
     msg_count = 0
-    while True:
-        try:
+    try:
+        while True:
             text = get_clipboard()
             if text and text != last_text:
                 last_text = text
                 msg_count += 1
-                # every 10 clipboard changes, drop a reminder into clipboard
                 if msg_count % 10 == 0:
                     set_clipboard(f"{SKIP_MARKER} یادآوری: لطفاً کد را یک‌یکی بده و با دکمه کپی تست کن.")
                     notify("یادآوری 📌", "هر ۱۰ پیام یکبار")
                 process_once(force, timeout)
             time.sleep(interval)
-        except KeyboardInterrupt:
-            print("\n[bot] stopped.")
-            break
+    except KeyboardInterrupt:
+        print("\n[bot] stopped.")
+    finally:
+        release_wakelock()
 
 def main():
     ap = argparse.ArgumentParser()
@@ -232,7 +245,11 @@ def main():
     if args.watch:
         watch(args.interval, args.force, args.timeout)
     else:
-        process_once(args.force, args.timeout)
+        acquire_wakelock()
+        try:
+            process_once(args.force, args.timeout)
+        finally:
+            release_wakelock()
 
 if __name__ == "__main__":
     main()
