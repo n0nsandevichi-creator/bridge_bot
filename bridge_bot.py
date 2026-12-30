@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Chat Bridge Bot — Phase 8: fully automatic (wake-lock + blacklist + skip + memory + notify)."""
+"""Chat Bridge Bot — Phase 9.1: Clipboard Logger + Note Runner + Note Rotation (keep last 2)."""
 import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json
 
 SKIP_MARKER = "⛔"
 BLOCK_RE = re.compile(r"<<<RUN(?::(?P<name>[\w\-]+))?>>>\s*(?P<code>.*?)\s*<<<END>>>", re.S)
-STATE_FILE = os.path.expanduser("~/.bridge_bot_state")
+NOTES_FILE = os.path.expanduser("~/bridge_bot/notes.txt")
+SDCARD_NOTES = "/sdcard/notes.txt"
 ERROR_LOG = os.path.expanduser("~/.bridge_bot_error.log")
 MEMORY_FILE = os.path.expanduser("~/.bridge_bot_memory.json")
+LAST_CLIP_FILE = os.path.expanduser("~/.bridge_bot_last_clip.txt")
 MAX_OUTPUT = 4000
 MAX_HISTORY = 3
+KEEP_SECTIONS = 2       # how many recent sections to keep
+ROTATE_EVERY = 10       # every N messages, rotate
 
 FORBIDDEN_PATTERNS = [
     r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",
@@ -35,51 +39,23 @@ FORBIDDEN_PATTERNS = [
 def detect_clipboard():
     if shutil.which("termux-clipboard-get"):
         return ("termux", ["termux-clipboard-get"], ["termux-clipboard-set"])
-    if shutil.which("wl-paste"):
-        return ("wayland", ["wl-paste", "-n"], ["wl-copy"])
-    if shutil.which("xclip"):
-        return ("x11", ["xclip", "-selection", "clipboard", "-o"],
-                ["xclip", "-selection", "clipboard"])
-    if shutil.which("xsel"):
-        return ("x11", ["xsel", "-b", "-o"], ["xsel", "-b", "-i"])
     return (None, None, None)
 
 CLIP_ENV, CLIP_GET, CLIP_SET = detect_clipboard()
 
 def acquire_wakelock():
     if shutil.which("termux-wake-lock"):
-        try:
-            subprocess.run(["termux-wake-lock"], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print("[bot] wake-lock acquired")
-            return True
-        except Exception as e:
-            log_error(f"wake-lock failed: {e}")
-    return False
+        subprocess.run(["termux-wake-lock"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("[bot] wake-lock acquired")
 
 def release_wakelock():
     if shutil.which("termux-wake-unlock"):
-        try:
-            subprocess.run(["termux-wake-unlock"], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print("[bot] wake-lock released")
-        except Exception:
-            pass
+        subprocess.run(["termux-wake-unlock"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def notify(title, content):
     if shutil.which("termux-notification"):
-        try:
-            subprocess.run(["termux-notification", "--title", title, "--content", content],
-                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except Exception:
-            pass
-    if shutil.which("notify-send"):
-        try:
-            subprocess.run(["notify-send", title, content],
-                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+        subprocess.run(["termux-notification", "--title", title, "--content", content],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def log_error(msg):
     try:
@@ -103,14 +79,52 @@ def set_clipboard(text):
     except Exception as e:
         log_error(f"clipboard write failed: {e}")
 
-def extract_last_block(text):
-    matches = list(BLOCK_RE.finditer(text))
-    if not matches: return None
-    m = matches[-1]
-    return {"name": m.group("name") or "anon", "code": m.group("code")}
+def read_note():
+    try:
+        with open(NOTES_FILE, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return ""
 
-def block_hash(block):
-    return hashlib.sha256(block["code"].encode()).hexdigest()
+def write_note(text):
+    try:
+        with open(NOTES_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            with open(SDCARD_NOTES, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception:
+            pass
+    except Exception as e:
+        log_error(f"write_note failed: {e}")
+
+def append_note(section):
+    write_note(read_note() + section)
+
+def split_sections(text):
+    # split on section headers (CLIP or RESULT)
+    parts = re.split(r"(?=^={5,} CLIP|^={3,} RESULT)", text, flags=re.M)
+    return [p for p in parts if p.strip()]
+
+def rotate_note(keep=KEEP_SECTIONS):
+    secs = split_sections(read_note())
+    if len(secs) > keep:
+        write_note("".join(secs[-keep:]))
+        print(f"[bot] note rotated: kept {keep} of {len(secs)} sections")
+
+def load_last_clip():
+    try:
+        with open(LAST_CLIP_FILE, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+def save_last_clip(text):
+    try:
+        with open(LAST_CLIP_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
 
 def load_memory():
     try:
@@ -142,15 +156,12 @@ def run_block(block, timeout):
         try:
             out, err = p.communicate(timeout=timeout)
             rc = p.returncode
-            if rc != 0:
-                log_error(f"block '{block['name']}' exited with code {rc}")
         except subprocess.TimeoutExpired:
             try: os.killpg(os.getpgid(p.pid), 9)
             except Exception: p.kill()
             out, err = p.communicate()
             rc = 124
             timed_out = True
-            log_error(f"block '{block['name']}' TIMEOUT after {timeout}s")
     finally:
         try: os.unlink(path)
         except Exception: pass
@@ -158,77 +169,71 @@ def run_block(block, timeout):
 
 def format_output(rc, out, err, timed_out=False, timeout_secs=None):
     if timed_out:
-        header = f"EXIT: 124\n[TIMEOUT after {timeout_secs}s — process killed]"
+        header = f"EXIT: 124\n[TIMEOUT after {timeout_secs}s]"
     else:
         header = f"EXIT: {rc}"
-    if not out and not err:
-        body = "(no output)" if rc == 0 or timed_out else f"(no output, exit {rc})"
-    else:
-        parts = []
-        if out: parts.append(f"--- STDOUT ---\n{out.rstrip()}")
-        if err: parts.append(f"--- STDERR ---\n{err.rstrip()}")
-        body = "\n".join(parts)
+    parts = []
+    if out: parts.append(f"--- STDOUT ---\n{out.rstrip()}")
+    if err: parts.append(f"--- STDERR ---\n{err.rstrip()}")
+    body = "\n".join(parts) if parts else "(no output)"
     if len(body) > MAX_OUTPUT:
         body = "…[truncated]…\n" + body[-MAX_OUTPUT:]
     return f"{header}\n{body}"
 
-def process_once(force, timeout):
-    text = get_clipboard()
-    if not text:
-        print("[bot] clipboard empty"); return False
+def process_clipboard_and_notes(force, timeout, msg_count):
+    clip = get_clipboard()
+    if clip:
+        last = load_last_clip()
+        if clip != last:
+            save_last_clip(clip)
+            if not clip.lstrip().startswith(SKIP_MARKER):
+                append_note(f"\n\n===== CLIP @ {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{clip}\n")
+                msg_count += 1
+                print(f"[bot] clipboard saved to note ({len(clip)} chars), msg #{msg_count}")
+            else:
+                print("[bot] clipboard started with skip marker, not saved")
 
-    if text.lstrip().startswith(SKIP_MARKER):
-        print(f"[bot] SKIP: text starts with skip marker ({SKIP_MARKER})")
-        return False
-
-    block = extract_last_block(text)
-    if not block:
-        print("[bot] no block in clipboard"); return False
-
-    forbidden = is_forbidden(block["code"])
-    if forbidden:
-        print(f"[bot] BLOCKED by blacklist: {forbidden}")
-        log_error(f"block '{block['name']}' BLOCKED: {forbidden}")
-        set_clipboard(f"EXIT: 403\n[BLOCKED] دستور غیرمجاز: {forbidden}")
-        notify("کد بلاک شد 🚫", f"الگوی غیرمجاز: {forbidden}")
-        return False
-
-    h = block_hash(block)
+    note_text = read_note()
+    matches = list(BLOCK_RE.finditer(note_text))
     mem = load_memory()
-    if not force and h in mem:
-        print(f"[bot] block '{block['name']}' already in last {MAX_HISTORY} memory; skipping")
-        notify("کد تکراری ⏭", "این کد در ۳ کد آخر اجرا شده")
-        return False
+    for m in matches:
+        code = m.group("code")
+        name = m.group("name") or "anon"
+        h = hashlib.sha256(code.encode()).hexdigest()
+        if not force and h in mem:
+            continue
+        forbidden = is_forbidden(code)
+        if forbidden:
+            res = f"=== RESULT ({name}) ===\nEXIT: 403\n[BLOCKED] {forbidden}\n"
+            append_note("\n" + res)
+            set_clipboard(res)
+            notify("کد بلاک شد 🚫", f"الگوی غیرمجاز: {forbidden}")
+            save_memory(mem + [h])
+            continue
+        print(f"[bot] executing '{name}' from notes…")
+        rc, out, err, timed_out = run_block({"name": name, "code": code}, timeout)
+        save_memory(mem + [h])
+        res = format_output(rc, out, err, timed_out, timeout)
+        marker = f"=== RESULT ({name}) @ {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{res}\n"
+        append_note("\n" + marker)
+        set_clipboard(res)
+        print(f"[bot] done '{name}' EXIT={rc}")
 
-    print(f"[bot] executing '{block['name']}'…")
-    rc, out, err, timed_out = run_block(block, timeout)
-    save_memory(mem + [h])
-    result = format_output(rc, out, err, timed_out, timeout)
-    set_clipboard(result)
-    print(f"[bot] done. EXIT={rc}. Output in clipboard ({len(result)} chars)")
-    if rc == 0:
-        notify("کد اجرا شد ✅", "EXIT: 0 — خروجی در کلیپ‌بورد است")
-    elif rc == 124:
-        notify("کد timeout خورد ⏱", f"EXIT: 124 — بعد از {timeout}s")
-    else:
-        notify("کد خطا داد ❌", f"EXIT: {rc} — خروجی در کلیپ‌بورد است")
-    return True
+    if msg_count >= ROTATE_EVERY:
+        rotate_note(KEEP_SECTIONS)
+        msg_count = 0
+    return msg_count
 
 def watch(interval, force, timeout):
     acquire_wakelock()
-    print(f"[bot] watching ({CLIP_ENV or 'no clipboard'}) every {interval}s… Ctrl+C to stop")
-    last_text = ""
+    print(f"[bot] watching clipboard + notes every {interval}s… Ctrl+C to stop")
     msg_count = 0
     try:
         while True:
-            text = get_clipboard()
-            if text and text != last_text:
-                last_text = text
-                msg_count += 1
-                if msg_count % 10 == 0:
-                    set_clipboard(f"{SKIP_MARKER} یادآوری: لطفاً کد را یک‌یکی بده و با دکمه کپی تست کن.")
-                    notify("یادآوری 📌", "هر ۱۰ پیام یکبار")
-                process_once(force, timeout)
+            try:
+                msg_count = process_clipboard_and_notes(force, timeout, msg_count)
+            except Exception as e:
+                log_error(f"loop error: {e}")
             time.sleep(interval)
     except KeyboardInterrupt:
         print("\n[bot] stopped.")
@@ -238,18 +243,14 @@ def watch(interval, force, timeout):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--watch", action="store_true")
-    ap.add_argument("--interval", type=float, default=2.0)
+    ap.add_argument("--interval", type=float, default=0.3)
     ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
     if args.watch:
         watch(args.interval, args.force, args.timeout)
     else:
-        acquire_wakelock()
-        try:
-            process_once(args.force, args.timeout)
-        finally:
-            release_wakelock()
+        process_clipboard_and_notes(args.force, args.timeout, 0)
 
 if __name__ == "__main__":
     main()
