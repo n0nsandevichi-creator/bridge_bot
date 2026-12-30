@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Chat Bridge Bot — Phase 10: 3-bot architecture (clip->note1, note1->exec->note2, note2->clipboard)."""
-import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile, time, json, threading
+import argparse, hashlib, os, re, shutil, signal, subprocess, sys, tempfile, time, json, threading
 
 SKIP_MARKER = "⛔"            # marker for messages allowed into note1
 BLOCK_RE = re.compile(r"<<<RUN(?::(?P<name>[\w\-]+))?>>>\s*(?P<code>.*?)\s*<<<END>>>", re.S)
@@ -16,14 +16,17 @@ MAX_HISTORY = 3
 POLL = 0.3
 
 FORBIDDEN_PATTERNS = [
-    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\s*$",
-    r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*\s+/\s*$",
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/\*?\s*$",
+    r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*\s+/\*?\s*$",
+    r"\brm\s+-[a-zA-Z]*rf[a-zA-Z]*\s+/\*?\s*$",
+    r"\brm\s+-[a-zA-Z]*fr[a-zA-Z]*\s+/\*?\s*$",
     r"\bmkfs\b",
     r"\bdd\s+.*of=/dev/",
     r"\bshred\b",
     r">\s*/dev/sd[a-z]",
     r"\bwipefs\b",
-    r":\(\)\s*\{\s*:\|:&\s*\};:",
+    r":\(\)\s*\{.*:\|:.*&.*\};:",
+    r"\b\w+\(\)\s*\{\s*\w+\|\w+&\s*\};\s*\w+",
     r"\bkill\s+-9\s+-1\b",
     r"\bshutdown\b",
     r"\breboot\b",
@@ -167,8 +170,11 @@ def run_block(block, timeout):
             out, err = p.communicate(timeout=timeout)
             rc = p.returncode
         except subprocess.TimeoutExpired:
-            try: os.killpg(os.getpgid(p.pid), 9)
-            except Exception: p.kill()
+            try:
+                os.killpg(os.getpgid(p.pid), 9)
+            except Exception:
+                try: p.kill()
+                except Exception: pass
             out, err = p.communicate()
             rc = 124
             timed_out = True
@@ -221,6 +227,14 @@ def bot2_loop(stop_event, timeout):
                     section = f"\n=== NOTE2 RESULT ({name}) @ {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{res}\n"
                     append_file(NOTE2, section)
                     print(f"[bot2] result for '{name}' written to note2")
+
+                # trim notes1.txt to avoid unbounded growth
+                try:
+                    full = read_file(NOTE1)
+                    if len(full) > 5000:
+                        write_file(NOTE1, full[-5000:])
+                except Exception:
+                    pass
             time.sleep(POLL)
         except Exception as e:
             log_error(f"bot2 error: {e}")
@@ -258,6 +272,13 @@ def main():
     acquire_wakelock()
     stop_event = threading.Event()
 
+    def _sigterm(signum, frame):
+        print("\n[bot] SIGTERM received, stopping…")
+        stop_event.set()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _sigterm)
+
     t1 = threading.Thread(target=bot1_loop, args=(stop_event,), daemon=True)
     t2 = threading.Thread(target=bot2_loop, args=(stop_event, args.timeout), daemon=True)
     t3 = threading.Thread(target=bot3_loop, args=(stop_event,), daemon=True)
@@ -269,8 +290,8 @@ def main():
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n[bot] stopping…")
-        stop_event.set()
     finally:
+        stop_event.set()
         release_wakelock()
 
 if __name__ == "__main__":

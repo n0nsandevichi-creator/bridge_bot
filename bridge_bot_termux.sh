@@ -24,7 +24,7 @@ write_clipboard() { printf '%s' "$1" | termux-clipboard-set 2>/dev/null || true;
 extract_block() {
   local content="$1"
   printf '%s' "$content" | awk '
-    /^<<<RUN>>>$/ { inblock=1; buf=""; next }
+    /^<<<RUN(:[A-Za-z0-9_-]+)?>>>$/ { inblock=1; buf=""; next }
     /^<<<END>>>$/ { if (inblock) { last=buf; inblock=0 } ; next }
     { if (inblock) buf = buf $0 "\n" }
     END {
@@ -35,7 +35,9 @@ extract_block() {
 }
 
 hash_block() {
-  printf '%s' "$1" | sha256sum | awk '{print $1}'
+  local b="$1"
+  while [ "${b%$'\n'}" != "$b" ]; do b="${b%$'\n'}"; done
+  printf '%s' "$b" | sha256sum | awk '{print $1}'
 }
 
 read_last_hash() {
@@ -51,7 +53,7 @@ write_last_hash() {
 run_block() {
   local block="$1"
   local tmpfile errfile
-  tmpfile="$(mktemp "${TMPDIR:-$PREFIX/tmp}/bridge_bot.XXXXXX")"
+  tmpfile="$(mktemp "${TMPDIR:-${PREFIX:-/tmp}/tmp}/bridge_bot.XXXXXX")"
   errfile="$(mktemp "${TMPDIR:-$PREFIX/tmp}/bridge_bot_err.XXXXXX")"
   printf '%s' "$block" > "$tmpfile"
 

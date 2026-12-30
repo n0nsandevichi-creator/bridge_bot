@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+notes.txt
+notes1.txt
+notes2.txt
+*.bak
+*.final
